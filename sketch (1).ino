@@ -10,6 +10,8 @@
  * Cada passo de controle roda a cada 1 s e representa 1 minuto de tempo real.
  * Modo malha aberta: publicar 0 a 100 no tópico "manual" fixa o exaustor;
  * publicar -1 volta para o controle fuzzy.
+ * Perturbação analógica: um potenciômetro (lido pelo ADC) soma uma geração
+ * extra de CO2 de 0 a 20 ppm/min (equivale a 0 a 10 pessoas a mais).
  * =============================================================================
  */
 
@@ -47,15 +49,17 @@ const int PINO_EXAUSTOR = 18;   // LED azul: brilho = velocidade do exaustor
 const int PINO_VERDE    = 19;   // CO2 abaixo do setpoint
 const int PINO_AMARELO  = 21;   // CO2 até 100 ppm acima do setpoint
 const int PINO_VERMELHO = 22;   // CO2 mais de 100 ppm acima do setpoint
+const int PINO_POT      = 34;   // potenciômetro: perturbação analógica (entrada do ADC)
 
 // -----------------------------------------------------------------------------
 // PARÂMETROS DA PLANTA (seção 4.8)
-// C[k] = a*C[k-1] + (1-a)*C_ext + g*N[k] - b*u[k],  com C >= C_ext
+// C[k] = a*C[k-1] + (1-a)*C_ext + g*N[k] + d[k] - b*u[k],  com C >= C_ext
 // -----------------------------------------------------------------------------
 const float A_INERCIA = 0.98f;    // fração do CO2 que permanece na sala por passo
 const float B_GANHO   = 0.968f;   // ppm/min removidos por 1% de exaustor
 const float G_PESSOA  = 2.0f;     // ppm/min gerados por pessoa
 const float C_EXT     = 420.0f;   // CO2 do ar externo (ppm)
+const float D_MAX     = 20.0f;    // perturbação extra máxima do potenciômetro (ppm/min)
 
 // -----------------------------------------------------------------------------
 // PARÂMETROS DO CONTROLADOR FUZZY (seções 4.5 e 4.6)
@@ -83,6 +87,7 @@ const unsigned long PASSO_MS = 1000;   // 1 passo = 1 s real = 1 min simulado
 float setpoints[3] = {800.0f, 1000.0f, 1120.0f};
 int   spAtivo      = 1;          // índice: 0 = SP1, 1 = SP2, 2 = SP3
 int   pessoas      = 30;
+float extra        = 0.0f;       // d: perturbação analógica do potenciômetro (ppm/min)
 float co2          = C_EXT;      // sala começa ventilada
 float co2Anterior  = C_EXT;
 float erro = 0, dErro = 0, saida = 0;
@@ -150,6 +155,12 @@ float lerSensor() {
   return co2;
 }
 
+// Perturbação analógica: lê o potenciômetro pelo ADC (0 a 4095) e converte para ppm/min
+float lerPerturbacao() {
+  int bruto = analogRead(PINO_POT);
+  return bruto / 4095.0f * D_MAX;
+}
+
 // Fuzzificação: graus de pertinência do erro e da variação do erro
 void fuzzificar(float e, float de, float muE[5], float muDE[5]) {
   pertinenciaEntrada(e, E_MAX, muE);
@@ -199,8 +210,8 @@ void atuar(float u) {
   digitalWrite(PINO_AMARELO,  co2 > sp && co2 <= sp + 100);
   digitalWrite(PINO_VERMELHO, co2 > sp + 100);
 
-  // Planta: C[k] = a*C[k-1] + (1-a)*C_ext + g*N - b*u
-  co2 = A_INERCIA * co2 + (1.0f - A_INERCIA) * C_EXT + G_PESSOA * pessoas - B_GANHO * u;
+  // Planta: C[k] = a*C[k-1] + (1-a)*C_ext + g*N + d - b*u
+  co2 = A_INERCIA * co2 + (1.0f - A_INERCIA) * C_EXT + G_PESSOA * pessoas + extra - B_GANHO * u;
   if (co2 < C_EXT) co2 = C_EXT;   // não fica abaixo do ar externo
 }
 
@@ -208,11 +219,11 @@ void atuar(float u) {
 void publicar(float c, float sp, float e, float de, float u) {
   char json[160];
   snprintf(json, sizeof(json),
-           "{\"k\":%lu,\"co2\":%.1f,\"sp\":%.0f,\"e\":%.1f,\"de\":%.1f,\"u\":%.1f,\"n\":%d,\"m\":%d}",
-           passo, c, sp, e, de, u, pessoas, modoManual ? 1 : 0);
+           "{\"k\":%lu,\"co2\":%.1f,\"sp\":%.0f,\"e\":%.1f,\"de\":%.1f,\"u\":%.1f,\"n\":%d,\"m\":%d,\"d\":%.1f}",
+           passo, c, sp, e, de, u, pessoas, modoManual ? 1 : 0, extra);
   if (mqtt.connected()) mqtt.publish(TOPICO_ESTADO, json);
 
-  Serial.printf("%lu,%.1f,%.0f,%.1f,%.1f,%.1f,%d,%d\n", passo, c, sp, e, de, u, pessoas, modoManual ? 1 : 0);
+  Serial.printf("%lu,%.1f,%.0f,%.1f,%.1f,%.1f,%d,%d,%.1f\n", passo, c, sp, e, de, u, pessoas, modoManual ? 1 : 0, extra);
 }
 
 // =============================================================================
@@ -275,6 +286,7 @@ void setup() {
   pinMode(PINO_VERDE, OUTPUT);
   pinMode(PINO_AMARELO, OUTPUT);
   pinMode(PINO_VERMELHO, OUTPUT);
+  pinMode(PINO_POT, INPUT);
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
   ledcAttach(PINO_EXAUSTOR, 5000, 8);
 #else
@@ -293,7 +305,7 @@ void setup() {
   mqtt.setServer(MQTT_BROKER, MQTT_PORTA);
   mqtt.setCallback(callbackMqtt);
 
-  Serial.println("passo,co2,sp,e,de,u,pessoas,modo");   // cabeçalho do CSV (modo: 0 = fuzzy, 1 = malha aberta)
+  Serial.println("passo,co2,sp,e,de,u,pessoas,modo,extra");   // cabeçalho do CSV (modo: 0 = fuzzy, 1 = malha aberta)
 }
 
 void loop() {
@@ -303,8 +315,9 @@ void loop() {
   if (millis() - ultimoPasso < PASSO_MS) return;
   ultimoPasso = millis();
 
-  // 1. Leitura
+  // 1. Leituras: CO2 da sala e perturbação analógica
   float c  = lerSensor();
+  extra    = lerPerturbacao();
   float sp = setpoints[spAtivo];
 
   // 2. Erro e variação do erro (Δe pela medição: sem pico na troca de SP)
